@@ -295,6 +295,7 @@ public class MainHook implements IXposedHookLoadPackage {
     // ---------------- v2.0 引擎直连 ----------------
 
     private static volatile Class<?> sEngineBase;
+    private static final java.util.List<Object> sEngines = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile Object sEngine;
     private static volatile java.lang.reflect.Method sSaveMethod;
     private static volatile java.lang.reflect.Method sCopier;
@@ -421,6 +422,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             sEngine = param.thisObject;
+                            if (!sEngines.contains(param.thisObject)) {
+                                sEngines.add(param.thisObject);
+                            }
                             log("engine instance: " + sEngine.getClass().getName());
                         }
                     });
@@ -467,47 +471,59 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /** 主动让引擎把内存词写盘：先调它的保存方法，再调复制器。 */
+    /** 主动让引擎把内存词写盘：逐个尝试候选无参方法，文件一变就停。 */
     private static void forceEngineSave() {
         Object engine = sEngine;
         if (engine == null) {
             return;
         }
-        long before = -1;
-        try {
-            Context ctx = AndroidAppHelper.currentApplication();
-            File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
-            before = dst.exists() ? dst.length() : -1;
-        } catch (Throwable ignored) {
+        Context ctx = AndroidAppHelper.currentApplication();
+        if (ctx == null) {
+            return;
         }
-        try {
-            java.lang.reflect.Method m = sSaveMethod;
-            if (m != null) {
-                m.invoke(engine);
-                log("engine save invoked: " + m.getName());
+        File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
+        long before = dst.exists() ? dst.length() : -1;
+        long beforeMtime = dst.exists() ? dst.lastModified() : 0;
+
+        java.util.List<Object> targets = new java.util.ArrayList<>(sEngines);
+        if (targets.isEmpty() && engine != null) {
+            targets.add(engine);
+        }
+        String[] candidates = {"A", "r", "g", "close", "q", "F", "c"};
+        outer:
+        for (Object target : targets) {
+            for (String name : candidates) {
+                try {
+                    java.lang.reflect.Method m = target.getClass().getMethod(name);
+                    if (m.getReturnType() != void.class || m.getParameterCount() != 0) {
+                        continue;
+                    }
+                    m.setAccessible(true);
+                    m.invoke(target);
+                    long now = dst.exists() ? dst.lastModified() : 0;
+                    long len = dst.exists() ? dst.length() : -1;
+                    log("try " + target.getClass().getName() + "." + name + " -> " + len
+                            + "B/" + now);
+                    if (now != beforeMtime || len != before) {
+                        log("engine save OK via " + name);
+                        break outer;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
-        } catch (Throwable t) {
-            log("engine save failed: " + t);
         }
         try {
             java.lang.reflect.Method c = sCopier;
-            Context ctx = AndroidAppHelper.currentApplication();
-            if (c != null && ctx != null) {
+            if (c != null) {
                 c.invoke(null, ctx, engine);
                 log("copier invoked");
             }
         } catch (Throwable t) {
             log("copier failed: " + t);
         }
-        try {
-            Context ctx = AndroidAppHelper.currentApplication();
-            File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
-            long after = dst.exists() ? dst.length() : -1;
-            log("engine save result: " + before + " -> " + after);
-        } catch (Throwable ignored) {
-        }
+        long after = dst.exists() ? dst.length() : -1;
+        log("engine save result: " + before + " -> " + after);
     }
-
     // ---------------- 备份 ----------------
 
     private static void backup() {
