@@ -51,14 +51,14 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String LOG_NAME = "gds.log";
     private static final String CONF_NAME = "gds.conf";
     private static final long LOG_MAX_BYTES = 100 * 1024;
-    private static final long DELAY_MS = 3_000L;
+    private static final long DELAY_MS = 2_000L;
 
     private static volatile Object sFacilitator;
     private static volatile Runnable sFlushTask;
     private static volatile long sLastFlush;
     private static volatile long sColdStartMs;
 
-    private static volatile long sCooldownMs = 20_000L;
+    private static volatile long sCooldownMs = 10_000L;
     private static volatile boolean sBackupEnabled = true;
     private static volatile int sBackupKeep = 20;
     private static volatile long sConfCheckedAt;
@@ -98,6 +98,7 @@ public class MainHook implements IXposedHookLoadPackage {
         hookIme("onFinishInputView");
         hookIme("hideWindow");
         hookIme("onWindowHidden");
+        hookIme("onUpdateSelection");
 
         registerScreenOff();
     }
