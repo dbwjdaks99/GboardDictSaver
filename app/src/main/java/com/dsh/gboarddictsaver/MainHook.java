@@ -101,6 +101,13 @@ public class MainHook implements IXposedHookLoadPackage {
         hookIme("onUpdateSelection");
 
         registerScreenOff();
+        final ClassLoader cl = lpparam.classLoader;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                setupEngine(cl);
+            }
+        }, "GDictSaver-Engine").start();
     }
 
     private void hookIme(String method) {
@@ -191,6 +198,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 try {
                     target.run();
                     log("flushed (" + reason + ")");
+                    forceEngineSave();
                     syncUserDict();
                     if (sBackupEnabled) {
                         backup();
@@ -280,6 +288,223 @@ public class MainHook implements IXposedHookLoadPackage {
         } finally {
             closeQuietly(in);
             closeQuietly(out);
+        }
+    }
+
+
+    // ---------------- v2.0 引擎直连 ----------------
+
+    private static volatile Class<?> sEngineBase;
+    private static volatile Object sEngine;
+    private static volatile java.lang.reflect.Method sSaveMethod;
+    private static volatile java.lang.reflect.Method sCopier;
+
+    /** 遍历 App 的 dex，拿到全部类名（不加载）。 */
+    private static java.util.List<String> allClassNames(ClassLoader cl) {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        try {
+            Object pathList = XposedHelpers.getObjectField(cl, "pathList");
+            Object[] elements = (Object[]) XposedHelpers.getObjectField(pathList, "dexElements");
+            for (Object el : elements) {
+                Object dexFile = null;
+                try {
+                    dexFile = XposedHelpers.getObjectField(el, "dexFile");
+                } catch (Throwable ignored) {
+                }
+                if (dexFile == null) {
+                    continue;
+                }
+                try {
+                    java.lang.reflect.Method entries = dexFile.getClass().getDeclaredMethod("entries");
+                    entries.setAccessible(true);
+                    java.util.Enumeration<?> e = (java.util.Enumeration<?>) entries.invoke(dexFile);
+                    while (e.hasMoreElements()) {
+                        out.add((String) e.nextElement());
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            log("dex scan failed: " + t);
+        }
+        return out;
+    }
+
+    /** 找「至少两个抽象方法返回 String[]，且至少一个抽象 void 方法」的抽象类 → HMM 引擎基类。 */
+    private static Class<?> findEngineBase(ClassLoader cl) {
+        java.util.List<Class<?>> hits = new java.util.ArrayList<>();
+        for (String name : allClassNames(cl)) {
+            try {
+                Class<?> c = Class.forName(name, false, cl);
+                if (!java.lang.reflect.Modifier.isAbstract(c.getModifiers())) {
+                    continue;
+                }
+                int arr = 0, voids = 0;
+                for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                    if (!java.lang.reflect.Modifier.isAbstract(m.getModifiers())) {
+                        continue;
+                    }
+                    if (m.getReturnType() == String[].class) {
+                        arr++;
+                    } else if (m.getReturnType() == void.class) {
+                        voids++;
+                    }
+                }
+                if (arr >= 2 && voids >= 1) {
+                    hits.add(c);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        log("engine candidates: " + hits.size());
+        for (Class<?> c : hits) {
+            log("  " + c.getName());
+        }
+        for (Class<?> c : hits) {
+            if (c.getName().startsWith("com.google.android")) {
+                return c;
+            }
+        }
+        return hits.isEmpty() ? null : hits.get(0);
+    }
+
+    /** 找静态 void (Context, 引擎基类) 的复制器。 */
+    private static java.lang.reflect.Method findCopier(ClassLoader cl, Class<?> engineBase) {
+        for (String name : allClassNames(cl)) {
+            try {
+                Class<?> c = Class.forName(name, false, cl);
+                for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                    if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                        continue;
+                    }
+                    if (m.getReturnType() != void.class) {
+                        continue;
+                    }
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (ps.length == 2 && ps[0] == Context.class && ps[1] == engineBase) {
+                        log("copier: " + c.getName() + "." + m.getName());
+                        return m;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void setupEngine(ClassLoader cl) {
+        try {
+            Class<?> base = null;
+            try {
+                base = Class.forName("defpackage.hkn", false, cl);
+            } catch (Throwable ignored) {
+            }
+            if (base == null) {
+                base = findEngineBase(cl);
+            }
+            if (base == null) {
+                log("engine base not found");
+                return;
+            }
+            sEngineBase = base;
+            log("engine base: " + base.getName());
+            final Class<?> baseRef = base;
+
+            // 抓实例：hook 所有子类的构造函数
+            for (String name : allClassNames(cl)) {
+                try {
+                    Class<?> c = Class.forName(name, false, cl);
+                    if (c.getSuperclass() != baseRef || c.isInterface()) {
+                        continue;
+                    }
+                    XposedBridge.hookAllConstructors(c, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            sEngine = param.thisObject;
+                            log("engine instance: " + sEngine.getClass().getName());
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+
+            // 复制器
+            java.lang.reflect.Method copier = null;
+            try {
+                Class<?> hlx = Class.forName("defpackage.hlx", false, cl);
+                for (java.lang.reflect.Method m : hlx.getDeclaredMethods()) {
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == void.class
+                            && ps.length == 2 && ps[0] == Context.class && ps[1] == baseRef) {
+                        copier = m;
+                        log("copier: " + m.getName());
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (copier == null) {
+                copier = findCopier(cl, baseRef);
+            }
+            sCopier = copier;
+
+            // 保存方法：优先 r()，再 g()/close()
+            for (String n : new String[]{"r", "g", "close", "q"}) {
+                try {
+                    java.lang.reflect.Method m = baseRef.getDeclaredMethod(n);
+                    if (m.getReturnType() == void.class) {
+                        m.setAccessible(true);
+                        sSaveMethod = m;
+                        log("save method: " + n);
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            log("setupEngine failed: " + t);
+        }
+    }
+
+    /** 主动让引擎把内存词写盘：先调它的保存方法，再调复制器。 */
+    private static void forceEngineSave() {
+        Object engine = sEngine;
+        if (engine == null) {
+            return;
+        }
+        long before = -1;
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
+            before = dst.exists() ? dst.length() : -1;
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.lang.reflect.Method m = sSaveMethod;
+            if (m != null) {
+                m.invoke(engine);
+                log("engine save invoked: " + m.getName());
+            }
+        } catch (Throwable t) {
+            log("engine save failed: " + t);
+        }
+        try {
+            java.lang.reflect.Method c = sCopier;
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (c != null && ctx != null) {
+                c.invoke(null, ctx, engine);
+                log("copier invoked");
+            }
+        } catch (Throwable t) {
+            log("copier failed: " + t);
+        }
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
+            long after = dst.exists() ? dst.length() : -1;
+            log("engine save result: " + before + " -> " + after);
+        } catch (Throwable ignored) {
         }
     }
 
