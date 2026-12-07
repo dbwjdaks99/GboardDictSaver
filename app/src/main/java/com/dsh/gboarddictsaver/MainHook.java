@@ -471,6 +471,58 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    /** 找到引擎持有的 HmmEngineInterfaceImpl，调 close() 让 native 把词刷到 tmp。 */
+    private static void closeEngineInterfaces(Context ctx) {
+        try {
+            Class<?> iface = Class.forName(
+                    "com.google.android.apps.inputmethod.libs.hmm.HmmEngineInterfaceImpl", false,
+                    MainHook.class.getClassLoader());
+            java.util.List<Object> found = new java.util.ArrayList<>();
+            for (Object engine : sEngines) {
+                for (java.lang.reflect.Field f : engine.getClass().getDeclaredFields()) {
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(engine);
+                        if (v != null && iface.isInstance(v)) {
+                            found.add(v);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            // 引擎本身也可能是接口实现的持有者，再扫一层
+            java.util.List<Object> extra = new java.util.ArrayList<>();
+            for (Object o : found) {
+                for (java.lang.reflect.Field f : o.getClass().getDeclaredFields()) {
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(o);
+                        if (v != null && iface.isInstance(v)) {
+                            extra.add(v);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            found.addAll(extra);
+            log("engine interfaces found: " + found.size());
+            for (Object o : found) {
+                try {
+                    java.lang.reflect.Method close = iface.getMethod("close");
+                    close.invoke(o);
+                    log("engine interface closed: " + o.getClass().getName());
+                } catch (Throwable t) {
+                    log("close failed: " + t);
+                }
+            }
+            File tmpDir = new File(ctx.getFilesDir(), "tmp_hmm_user_history");
+            File tmp = new File(tmpDir, "user_dict_3_3");
+            log("tmp after close: " + (tmp.exists() ? tmp.length() + "B" : "none"));
+        } catch (Throwable t) {
+            log("closeEngineInterfaces failed: " + t);
+        }
+    }
+
     /** 主动让引擎把内存词写盘：逐个尝试候选无参方法，文件一变就停。 */
     private static void forceEngineSave() {
         Object engine = sEngine;
@@ -485,6 +537,11 @@ public class MainHook implements IXposedHookLoadPackage {
         long before = dst.exists() ? dst.length() : -1;
         long beforeMtime = dst.exists() ? dst.lastModified() : 0;
 
+        if (sEngines.isEmpty()) {
+            log("no engine captured");
+            return;
+        }
+        closeEngineInterfaces(ctx);
         java.util.List<Object> targets = new java.util.ArrayList<>(sEngines);
         if (targets.isEmpty() && engine != null) {
             targets.add(engine);
