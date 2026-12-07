@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="false"
+        android:label="Gboard 词库保存">
+
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription"
+            android:value="键盘收起时把 Gboard 用户词库写入磁盘，避免新学的词丢失" />
+        <meta-data android:name="xposedminversion" android:value="93" />
+    </application>
+</manifest>
