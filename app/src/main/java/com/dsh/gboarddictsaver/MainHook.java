@@ -164,7 +164,7 @@ public class MainHook implements IXposedHookLoadPackage {
         java.io.FileWriter w = null;
         try {
             java.io.File dir = new java.io.File(Environment.getExternalStorageDirectory(),
-                    "Android/data/com.google.android.inputmethod.latin/files");
+                    "Android/media/com.google.android.inputmethod.latin");
             if (!dir.exists()) {
                 dir.mkdirs();
             }
