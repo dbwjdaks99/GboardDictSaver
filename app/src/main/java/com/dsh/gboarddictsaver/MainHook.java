@@ -208,6 +208,44 @@ public class MainHook implements IXposedHookLoadPackage {
      * 只有在引擎初始化/重置时才由 hlx.b(...) 复制到 files/<name>。
      * 这里直接做同样的复制：tmp 比 files 新才覆盖。
      */
+    private static volatile String sLastListing;
+
+    /** 记录 Gboard 私有目录里文件的变化，用来找出真正的词库落盘位置。 */
+    private static void logFileChanges(Context ctx) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            File[] dirs = new File[]{
+                    ctx.getFilesDir(),
+                    new File(ctx.getApplicationInfo().dataDir, "databases"),
+                    new File(ctx.getFilesDir(), "tmp_hmm_user_history")
+            };
+            for (File dir : dirs) {
+                sb.append('[').append(dir.getName()).append(']');
+                File[] files = dir.listFiles();
+                if (files != null) {
+                    Arrays.sort(files, new Comparator<File>() {
+                        @Override
+                        public int compare(File a, File b) {
+                            return a.getName().compareTo(b.getName());
+                        }
+                    });
+                    for (File f : files) {
+                        sb.append(' ').append(f.getName()).append(':').append(f.length())
+                                .append('/').append(f.lastModified());
+                    }
+                }
+                sb.append(' ');
+            }
+            String listing = sb.toString();
+            if (!listing.equals(sLastListing)) {
+                sLastListing = listing;
+                log("files: " + listing);
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+    }
+
     private static void syncUserDict() {
         FileInputStream in = null;
         FileOutputStream out = null;
@@ -216,6 +254,7 @@ public class MainHook implements IXposedHookLoadPackage {
             if (ctx == null) {
                 return;
             }
+            logFileChanges(ctx);
             File tmpDir = new File(ctx.getFilesDir(), "tmp_hmm_user_history");
             File tmp = new File(tmpDir, "user_dict_3_3");
             File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
