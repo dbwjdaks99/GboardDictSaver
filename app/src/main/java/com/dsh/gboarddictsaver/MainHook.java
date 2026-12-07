@@ -73,6 +73,7 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
         sColdStartMs = SystemClock.elapsedRealtime();
+        sAppLoader = lpparam.classLoader;
         log("loaded in " + lpparam.processName);
 
         Class<?> facilitator = XposedHelpers.findClassIfExists(FACILITATOR, lpparam.classLoader);
@@ -294,6 +295,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     // ---------------- v2.0 引擎直连 ----------------
 
+    private static volatile ClassLoader sAppLoader;
     private static volatile Class<?> sEngineBase;
     private static final java.util.List<Object> sEngines = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile Object sEngine;
@@ -474,9 +476,14 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 找到引擎持有的 HmmEngineInterfaceImpl，调 close() 让 native 把词刷到 tmp。 */
     private static void closeEngineInterfaces(Context ctx) {
         try {
-            Class<?> iface = Class.forName(
-                    "com.google.android.apps.inputmethod.libs.hmm.HmmEngineInterfaceImpl", false,
-                    MainHook.class.getClassLoader());
+            ClassLoader cl = sAppLoader;
+            Class<?> iface = cl != null
+                    ? Class.forName("com.google.android.apps.inputmethod.libs.hmm.HmmEngineInterfaceImpl", false, cl)
+                    : null;
+            if (iface == null) {
+                log("HmmEngineInterfaceImpl not loadable");
+                return;
+            }
             java.util.List<Object> found = new java.util.ArrayList<>();
             for (Object engine : sEngines) {
                 for (java.lang.reflect.Field f : engine.getClass().getDeclaredFields()) {
