@@ -1,10 +1,25 @@
 package com.dsh.gboarddictsaver;
 
+import android.app.AndroidAppHelper;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.inputmethodservice.InputMethodService;
-import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
 import java.lang.reflect.Field;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.Locale;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -13,12 +28,16 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 在 Gboard 进程里，键盘收起 / 定时触发内部 UserHistory 落盘。
+ * Gboard 词库保存。
  *
- * 反编译可知：
- *   Delight5Facilitator.v = new <Runnable>("FlushUserHistory")
- *   run() -> gba.E() -> Decoder.flushPersonalizedDataToDisk()
- * 任务名保存在父类 nqf 的 String 字段里，所以要沿继承链找。
+ * 反编译可知 Delight5Facilitator 里有一个名为 FlushUserHistory 的 Runnable，
+ * run() 会调用 Decoder.flushPersonalizedDataToDisk()，把内存里的用户词写盘。
+ * 任务名存在父类 nqf 的 String 字段里，所以沿继承链找。
+ *
+ * v1.5：
+ *  - flush 成功后自动备份 user_dict_3_3 到 media 目录（与 Gboard 同 uid，不需要 root）
+ *  - 日志封顶 100KB，冷却/备份参数从 gds.conf 读取
+ *  - 去掉死循环定时器，改成"键盘收起后延迟 30 秒"+"熄屏兜底"
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -28,19 +47,32 @@ public class MainHook implements IXposedHookLoadPackage {
             "com.google.android.apps.inputmethod.libs.delight5.Delight5Facilitator";
     private static final String FLUSH_TASK_NAME = "FlushUserHistory";
 
-    private static final long COOLDOWN_MS = 5 * 60 * 1000L;
-    private static final long PERIODIC_MS = 5 * 60 * 1000L;
+    private static final String MEDIA_SUB = "";
+    private static final String LOG_NAME = "gds.log";
+    private static final String CONF_NAME = "gds.conf";
+    private static final long LOG_MAX_BYTES = 100 * 1024;
+    private static final long DELAY_MS = 30_000L;
 
     private static volatile Object sFacilitator;
     private static volatile Runnable sFlushTask;
     private static volatile long sLastFlush;
-    private static volatile boolean sPeriodicStarted;
+    private static volatile long sColdStartMs;
+
+    private static volatile long sCooldownMs = 5 * 60 * 1000L;
+    private static volatile boolean sBackupEnabled = true;
+    private static volatile int sBackupKeep = 20;
+    private static volatile long sConfCheckedAt;
+
+    private static Handler sHandler;
+    private static Runnable sScheduled;
+    private static boolean sReceiverRegistered;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!GBOARD.equals(lpparam.packageName)) {
             return;
         }
+        sColdStartMs = SystemClock.elapsedRealtime();
         log("loaded in " + lpparam.processName);
 
         Class<?> facilitator = XposedHelpers.findClassIfExists(FACILITATOR, lpparam.classLoader);
@@ -62,14 +94,12 @@ public class MainHook implements IXposedHookLoadPackage {
             log("hook constructor failed: " + t);
         }
 
-        hookIme("onStartInput");
-        hookIme("onStartInputView");
         hookIme("onFinishInput");
         hookIme("onFinishInputView");
         hookIme("hideWindow");
         hookIme("onWindowHidden");
 
-        startPeriodic();
+        registerScreenOff();
     }
 
     private void hookIme(String method) {
@@ -77,7 +107,8 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(InputMethodService.class, method, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    trigger(method);
+                    // 键盘收起后延迟一会儿再写盘，避免连续切换键盘时的抖动
+                    scheduleFlush(method);
                 }
             });
             log("hooked " + method);
@@ -86,27 +117,48 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void startPeriodic() {
-        if (sPeriodicStarted) {
-            return;
+    private static void scheduleFlush(String reason) {
+        if (sHandler == null) {
+            sHandler = new Handler(Looper.getMainLooper());
         }
-        sPeriodicStarted = true;
-        Thread t = new Thread(new Runnable() {
+        if (sScheduled != null) {
+            sHandler.removeCallbacks(sScheduled);
+        }
+        sScheduled = new Runnable() {
             @Override
             public void run() {
-                while (true) {
-                    try {
-                        Thread.sleep(PERIODIC_MS);
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                    trigger("periodic");
-                }
+                trigger("delayed-" + reason);
             }
-        }, "GDictSaver-Periodic");
-        t.setDaemon(true);
-        t.start();
-        log("periodic flush every " + (PERIODIC_MS / 60000) + " min");
+        };
+        sHandler.postDelayed(sScheduled, DELAY_MS);
+    }
+
+    private static void registerScreenOff() {
+        if (sReceiverRegistered) {
+            return;
+        }
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx == null) {
+                return;
+            }
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    scheduleFlush("screen-off");
+                }
+            };
+            IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            try {
+                ctx.registerReceiver(receiver, filter, 4 /* RECEIVER_NOT_EXPORTED */);
+            } catch (Throwable t) {
+                ctx.registerReceiver(receiver, filter);
+            }
+            sReceiverRegistered = true;
+            log("screen-off receiver registered");
+        } catch (Throwable t) {
+            log("register receiver failed: " + t);
+        }
     }
 
     private static void trigger(String reason) {
@@ -122,31 +174,165 @@ public class MainHook implements IXposedHookLoadPackage {
             log("trigger " + reason + ": no task");
             return;
         }
+        loadConfIfNeeded();
         final long now = SystemClock.elapsedRealtime();
         synchronized (MainHook.class) {
-            if (now - sLastFlush < COOLDOWN_MS) {
+            if (now - sLastFlush < sCooldownMs) {
                 return;
             }
             sLastFlush = now;
         }
         final Runnable target = task;
         log("trigger " + reason + ": flushing");
-        try {
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        target.run();
-                        log("flushed (" + reason + ")");
-                    } catch (Throwable t) {
-                        log("flush failed: " + t);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    target.run();
+                    log("flushed (" + reason + ")");
+                    if (sBackupEnabled) {
+                        backup();
                     }
+                } catch (Throwable t) {
+                    log("flush failed: " + t);
                 }
-            }, "GDictSaver-Flush").start();
+            }
+        }, "GDictSaver-Flush").start();
+    }
+
+    // ---------------- 备份 ----------------
+
+    private static void backup() {
+        FileInputStream in = null;
+        FileOutputStream out = null;
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx == null) {
+                return;
+            }
+            File src = new File(ctx.getFilesDir(), "user_dict_3_3");
+            if (!src.exists() || src.length() == 0) {
+                log("backup skipped, no user_dict_3_3");
+                return;
+            }
+            File media = ctx.getExternalMediaDirs() != null && ctx.getExternalMediaDirs().length > 0
+                    ? ctx.getExternalMediaDirs()[0] : null;
+            if (media == null) {
+                log("backup skipped, no media dir");
+                return;
+            }
+            File dir = new File(media, "backup");
+            if (!dir.exists() && !dir.mkdirs()) {
+                log("backup skipped, mkdir failed");
+                return;
+            }
+            String ts = new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
+            File dst = new File(dir, "user_dict_3_3-" + ts + ".bin");
+            in = new FileInputStream(src);
+            out = new FileOutputStream(dst);
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            log("backup ok: " + dst.getName() + " (" + dst.length() + "B)");
+            rotate(dir);
         } catch (Throwable t) {
-            log("spawn thread failed: " + t);
+            log("backup failed: " + t);
+        } finally {
+            closeQuietly(in);
+            closeQuietly(out);
         }
     }
+
+    private static void rotate(File dir) {
+        try {
+            File[] files = dir.listFiles();
+            if (files == null || files.length <= sBackupKeep) {
+                return;
+            }
+            Arrays.sort(files, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return Long.compare(b.lastModified(), a.lastModified());
+                }
+            });
+            for (int i = sBackupKeep; i < files.length; i++) {
+                if (files[i].delete()) {
+                    log("backup rotated: " + files[i].getName());
+                }
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c != null) {
+            try { c.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ---------------- 配置 ----------------
+
+    private static void loadConfIfNeeded() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - sConfCheckedAt < 60_000L) {
+            return;
+        }
+        sConfCheckedAt = now;
+        FileInputStream in = null;
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx == null) {
+                return;
+            }
+            File media = ctx.getExternalMediaDirs()[0];
+            File conf = new File(media, CONF_NAME);
+            if (!conf.exists()) {
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            in = new FileInputStream(conf);
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0 && sb.length() < 8192) {
+                sb.append(new String(buf, 0, n, "UTF-8"));
+            }
+            for (String line : sb.toString().split("\\r?\\n")) {
+                String s = line.trim();
+                if (s.isEmpty() || s.startsWith("#") || !s.contains("=")) {
+                    continue;
+                }
+                String k = s.substring(0, s.indexOf('=')).trim();
+                String v = s.substring(s.indexOf('=') + 1).trim();
+                if ("cooldown_minutes".equals(k)) {
+                    sCooldownMs = Math.max(1, parseInt(v, 5)) * 60_000L;
+                } else if ("backup".equals(k)) {
+                    sBackupEnabled = !"false".equalsIgnoreCase(v) && !"0".equals(v);
+                } else if ("backup_keep".equals(k)) {
+                    sBackupKeep = Math.max(1, parseInt(v, 20));
+                }
+            }
+            log("conf loaded: cooldown=" + (sCooldownMs / 60000) + "min backup=" + sBackupEnabled
+                    + " keep=" + sBackupKeep);
+        } catch (Throwable ignored) {
+            // ignore
+        } finally {
+            closeQuietly(in);
+        }
+    }
+
+    private static int parseInt(String v, int def) {
+        try {
+            return Integer.parseInt(v);
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    // ---------------- 任务查找 ----------------
 
     private static Runnable findFlushTask(Object facilitator) {
         StringBuilder diag = new StringBuilder();
@@ -161,8 +347,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     continue;
                 }
                 String name = taskName(value);
-                diag.append(f.getName()).append('=').append(value.getClass().getName())
-                        .append('[').append(name).append("] ");
+                diag.append(f.getName()).append('[').append(name).append("] ");
                 if (FLUSH_TASK_NAME.equals(name)) {
                     return (Runnable) value;
                 }
@@ -194,29 +379,52 @@ public class MainHook implements IXposedHookLoadPackage {
         return "?";
     }
 
+    // ---------------- 日志 ----------------
+
+    private static File mediaDir() {
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx != null) {
+                File[] dirs = ctx.getExternalMediaDirs();
+                if (dirs != null && dirs.length > 0) {
+                    return dirs[0];
+                }
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+        return null;
+    }
+
     private static void log(String msg) {
         XposedBridge.log(TAG + ": " + msg);
         fileLog(msg);
     }
 
     private static void fileLog(String msg) {
-        java.io.FileWriter w = null;
+        FileWriter w = null;
         try {
-            java.io.File dir = new java.io.File(Environment.getExternalStorageDirectory(),
-                    "Android/media/com.google.android.inputmethod.latin");
+            File dir = mediaDir();
+            if (dir == null) {
+                return;
+            }
             if (!dir.exists()) {
                 dir.mkdirs();
             }
-            w = new java.io.FileWriter(new java.io.File(dir, "gds.log"), true);
-            String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
-                    .format(new java.util.Date());
+            File f = new File(dir, LOG_NAME);
+            if (f.exists() && f.length() > LOG_MAX_BYTES) {
+                // 超过 100KB 就清空重来，避免日志无限增长
+                if (f.delete()) {
+                    XposedBridge.log(TAG + ": log rotated");
+                }
+            }
+            w = new FileWriter(f, true);
+            String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date());
             w.write(ts + " " + msg + "\n");
         } catch (Throwable ignored) {
             // ignore
         } finally {
-            if (w != null) {
-                try { w.close(); } catch (Throwable ignored) {}
-            }
+            closeQuietly(w);
         }
     }
 }
