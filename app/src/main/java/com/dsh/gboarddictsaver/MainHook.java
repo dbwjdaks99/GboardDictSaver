@@ -103,6 +103,24 @@ public class MainHook implements IXposedHookLoadPackage {
 
         registerScreenOff();
         final ClassLoader cl = lpparam.classLoader;
+        try {
+            Class<?> ifaceCls = Class.forName(
+                    "com.google.android.apps.inputmethod.libs.hmm.HmmEngineInterfaceImpl", false, cl);
+            XposedBridge.hookAllConstructors(ifaceCls, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!sIfaces.contains(param.thisObject)) {
+                        sIfaces.add(param.thisObject);
+                        log("iface created: " + param.thisObject.getClass().getName()
+                                + " total=" + sIfaces.size());
+                    }
+                }
+            });
+            log("hooked HmmEngineInterfaceImpl");
+        } catch (Throwable t) {
+            log("hook iface failed: " + t);
+        }
+
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -297,6 +315,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static volatile ClassLoader sAppLoader;
     private static volatile Class<?> sEngineBase;
+    private static final java.util.List<Object> sIfaces = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static final java.util.List<Object> sEngines = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile Object sEngine;
     private static volatile java.lang.reflect.Method sSaveMethod;
@@ -473,6 +492,32 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void collect(Object root, Class<?> type, java.util.Collection<Object> out, int depth) {
+        if (root == null || depth > 3) {
+            return;
+        }
+        for (java.lang.reflect.Field f : root.getClass().getDeclaredFields()) {
+            try {
+                if (f.getType().isPrimitive() || f.getType() == String.class) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object v = f.get(root);
+                if (v == null) {
+                    continue;
+                }
+                if (type.isInstance(v)) {
+                    out.add(v);
+                    continue;
+                }
+                if (depth < 3 && v.getClass().getName().startsWith("defpackage")) {
+                    collect(v, type, out, depth + 1);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /** 找到引擎持有的 HmmEngineInterfaceImpl，调 close() 让 native 把词刷到 tmp。 */
     private static void closeEngineInterfaces(Context ctx) {
         try {
@@ -484,7 +529,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 log("HmmEngineInterfaceImpl not loadable");
                 return;
             }
-            java.util.List<Object> found = new java.util.ArrayList<>();
+            java.util.List<Object> found = new java.util.ArrayList<>(sIfaces);
             for (Object engine : sEngines) {
                 for (java.lang.reflect.Field f : engine.getClass().getDeclaredFields()) {
                     try {
@@ -494,6 +539,15 @@ public class MainHook implements IXposedHookLoadPackage {
                             found.add(v);
                         }
                     } catch (Throwable ignored) {
+                    }
+                }
+            }
+            for (Object engine2 : sEngines) {
+                java.util.Collection<Object> deep = new java.util.ArrayList<>();
+                collect(engine2, iface, deep, 0);
+                for (Object o : deep) {
+                    if (!found.contains(o)) {
+                        found.add(o);
                     }
                 }
             }
