@@ -1,6 +1,7 @@
 package com.dsh.gboarddictsaver;
 
 import android.inputmethodservice.InputMethodService;
+import android.os.Environment;
 import android.os.SystemClock;
 
 import java.lang.reflect.Field;
@@ -155,5 +156,29 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static void log(String msg) {
         XposedBridge.log(TAG + ": " + msg);
+        fileLog(msg);
+    }
+
+    /** 写到 Gboard 自己的外部目录，免权限；方便在电脑/别的 App 里直接看。 */
+    private static void fileLog(String msg) {
+        java.io.FileWriter w = null;
+        try {
+            java.io.File dir = new java.io.File(Environment.getExternalStorageDirectory(),
+                    "Android/data/com.google.android.inputmethod.latin/files");
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            java.io.File f = new java.io.File(dir, "gds.log");
+            w = new java.io.FileWriter(f, true);
+            String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            w.write(ts + " " + msg + "\n");
+        } catch (Throwable ignored) {
+            // 写不了就算了，不影响主流程
+        } finally {
+            if (w != null) {
+                try { w.close(); } catch (Throwable ignored) {}
+            }
+        }
     }
 }
