@@ -51,14 +51,14 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String LOG_NAME = "gds.log";
     private static final String CONF_NAME = "gds.conf";
     private static final long LOG_MAX_BYTES = 100 * 1024;
-    private static final long DELAY_MS = 30_000L;
+    private static final long DELAY_MS = 3_000L;
 
     private static volatile Object sFacilitator;
     private static volatile Runnable sFlushTask;
     private static volatile long sLastFlush;
     private static volatile long sColdStartMs;
 
-    private static volatile long sCooldownMs = 5 * 60 * 1000L;
+    private static volatile long sCooldownMs = 20_000L;
     private static volatile boolean sBackupEnabled = true;
     private static volatile int sBackupKeep = 20;
     private static volatile long sConfCheckedAt;
@@ -145,7 +145,7 @@ public class MainHook implements IXposedHookLoadPackage {
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    scheduleFlush("screen-off");
+                    trigger("screen-off");
                 }
             };
             IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
@@ -236,7 +236,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 out.write(buf, 0, n);
             }
             out.flush();
-            log("backup ok: " + dst.getName() + " (" + dst.length() + "B)");
+            log("backup ok: " + dst.getName() + " (" + dst.length() + "B) src="
+                    + src.length() + "B mtime=" + src.lastModified());
             rotate(dir);
         } catch (Throwable t) {
             log("backup failed: " + t);
@@ -307,15 +308,15 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 String k = s.substring(0, s.indexOf('=')).trim();
                 String v = s.substring(s.indexOf('=') + 1).trim();
-                if ("cooldown_minutes".equals(k)) {
-                    sCooldownMs = Math.max(1, parseInt(v, 5)) * 60_000L;
+                if ("cooldown_seconds".equals(k)) {
+                    sCooldownMs = Math.max(5, parseInt(v, 20)) * 1000L;
                 } else if ("backup".equals(k)) {
                     sBackupEnabled = !"false".equalsIgnoreCase(v) && !"0".equals(v);
                 } else if ("backup_keep".equals(k)) {
                     sBackupKeep = Math.max(1, parseInt(v, 20));
                 }
             }
-            log("conf loaded: cooldown=" + (sCooldownMs / 60000) + "min backup=" + sBackupEnabled
+            log("conf loaded: cooldown=" + (sCooldownMs / 1000) + "s backup=" + sBackupEnabled
                     + " keep=" + sBackupKeep);
         } catch (Throwable ignored) {
             // ignore
