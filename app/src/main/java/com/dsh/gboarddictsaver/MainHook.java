@@ -119,6 +119,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 在 facilitator 的字段里找出名为 FlushUserHistory 的 Runnable。 */
     private static Runnable findFlushTask(Object facilitator) {
+        StringBuilder diag = new StringBuilder();
         for (Field f : facilitator.getClass().getDeclaredFields()) {
             try {
                 if ((f.getModifiers() & java.lang.reflect.Modifier.STATIC) != 0) {
@@ -126,32 +127,45 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 f.setAccessible(true);
                 Object value = f.get(facilitator);
-                if (value instanceof Runnable && hasName(value, FLUSH_TASK_NAME)) {
+                if (!(value instanceof Runnable)) {
+                    continue;
+                }
+                String name = taskName(value);
+                diag.append(f.getName()).append('=').append(value.getClass().getName())
+                        .append('[').append(name).append("] ");
+                if (FLUSH_TASK_NAME.equals(name)) {
                     return (Runnable) value;
                 }
             } catch (Throwable ignored) {
                 // 字段不可读就跳过
             }
         }
+        log("no flush task, candidates: " + diag);
         return null;
     }
 
-    /** nqf 把任务名存在一个 String 字段里。 */
-    private static boolean hasName(Object task, String name) {
-        for (Field f : task.getClass().getDeclaredFields()) {
-            try {
-                if (f.getType() != String.class) {
-                    continue;
+    /** nqf 把任务名存在父类的 String 字段里，需要沿继承链找。 */
+    private static String taskName(Object task) {
+        for (Class<?> c = task.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                try {
+                    if (f.getType() != String.class) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    Object v = f.get(task);
+                    if (v instanceof String && FLUSH_TASK_NAME.equals(v)) {
+                        return FLUSH_TASK_NAME;
+                    }
+                    if (v instanceof String && !((String) v).isEmpty()) {
+                        return (String) v;
+                    }
+                } catch (Throwable ignored) {
+                    // ignore
                 }
-                f.setAccessible(true);
-                if (name.equals(f.get(task))) {
-                    return true;
-                }
-            } catch (Throwable ignored) {
-                // ignore
             }
         }
-        return false;
+        return "?";
     }
 
     private static void log(String msg) {
