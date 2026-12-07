@@ -191,6 +191,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 try {
                     target.run();
                     log("flushed (" + reason + ")");
+                    syncUserDict();
                     if (sBackupEnabled) {
                         backup();
                     }
@@ -199,6 +200,48 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }
         }, "GDictSaver-Flush").start();
+    }
+
+
+    /**
+     * Gboard 的 HMM 引擎把工作副本写在 files/tmp_hmm_user_history/<name>，
+     * 只有在引擎初始化/重置时才由 hlx.b(...) 复制到 files/<name>。
+     * 这里直接做同样的复制：tmp 比 files 新才覆盖。
+     */
+    private static void syncUserDict() {
+        FileInputStream in = null;
+        FileOutputStream out = null;
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx == null) {
+                return;
+            }
+            File tmpDir = new File(ctx.getFilesDir(), "tmp_hmm_user_history");
+            File tmp = new File(tmpDir, "user_dict_3_3");
+            File dst = new File(ctx.getFilesDir(), "user_dict_3_3");
+            log("sync: tmp=" + (tmp.exists() ? tmp.length() + "B/" + tmp.lastModified() : "none")
+                    + " dst=" + (dst.exists() ? dst.length() + "B/" + dst.lastModified() : "none"));
+            if (!tmp.exists() || tmp.length() == 0) {
+                return;
+            }
+            if (dst.exists() && dst.lastModified() >= tmp.lastModified() && dst.length() == tmp.length()) {
+                return;
+            }
+            in = new FileInputStream(tmp);
+            out = new FileOutputStream(dst);
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            log("sync ok: " + dst.length() + "B");
+        } catch (Throwable t) {
+            log("sync failed: " + t);
+        } finally {
+            closeQuietly(in);
+            closeQuietly(out);
+        }
     }
 
     // ---------------- 备份 ----------------
