@@ -593,6 +593,15 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             found.addAll(extra);
             log("engine interfaces found: " + found.size());
+            if (!found.isEmpty()) {
+                try {
+                    Object last = found.get(found.size() - 1);
+                    iface.getMethod("close").invoke(last);
+                    log("closed latest iface");
+                } catch (Throwable t) {
+                    log("close latest failed: " + t);
+                }
+            }
             for (Object o : found) {
                 try {
                     java.lang.reflect.Method close = iface.getMethod("close");
@@ -600,6 +609,14 @@ public class MainHook implements IXposedHookLoadPackage {
                     log("engine interface closed: " + o.getClass().getName());
                 } catch (Throwable t) {
                     log("close failed: " + t);
+                }
+            }
+            for (Object engine3 : sEngines) {
+                try {
+                    java.lang.reflect.Method z = engine3.getClass().getMethod("z");
+                    z.invoke(engine3);
+                    log("called z on " + engine3.getClass().getName());
+                } catch (Throwable ignored) {
                 }
             }
             File tmpDir = new File(ctx.getFilesDir(), "tmp_hmm_user_history");
