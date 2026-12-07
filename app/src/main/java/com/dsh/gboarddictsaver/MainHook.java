@@ -13,13 +13,12 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 在 Gboard 进程里，键盘收起时触发内部 UserHistory 落盘。
+ * 在 Gboard 进程里，键盘收起 / 定时触发内部 UserHistory 落盘。
  *
- * 原理（通过反编译 Gboard 得到）：
+ * 反编译可知：
  *   Delight5Facilitator.v = new <Runnable>("FlushUserHistory")
  *   run() -> gba.E() -> Decoder.flushPersonalizedDataToDisk()
- * 该 Runnable 是 nqf 的子类，nqf 把名字存在实例的 String 字段里，
- * 所以运行时可以按名字 "FlushUserHistory" 把它找出来，不必依赖混淆后的字段名。
+ * 任务名保存在父类 nqf 的 String 字段里，所以要沿继承链找。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -29,12 +28,13 @@ public class MainHook implements IXposedHookLoadPackage {
             "com.google.android.apps.inputmethod.libs.delight5.Delight5Facilitator";
     private static final String FLUSH_TASK_NAME = "FlushUserHistory";
 
-    /** 两次保存之间的最小间隔，避免频繁触发原生写盘。 */
     private static final long COOLDOWN_MS = 5 * 60 * 1000L;
+    private static final long PERIODIC_MS = 5 * 60 * 1000L;
 
     private static volatile Object sFacilitator;
     private static volatile Runnable sFlushTask;
     private static volatile long sLastFlush;
+    private static volatile boolean sPeriodicStarted;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -43,9 +43,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         log("loaded in " + lpparam.processName);
 
-        final Class<?> facilitator = XposedHelpers.findClassIfExists(FACILITATOR, lpparam.classLoader);
+        Class<?> facilitator = XposedHelpers.findClassIfExists(FACILITATOR, lpparam.classLoader);
         if (facilitator == null) {
-            log("Delight5Facilitator not found, Gboard version may have changed");
+            log("Delight5Facilitator not found");
             return;
         }
 
@@ -62,12 +62,17 @@ public class MainHook implements IXposedHookLoadPackage {
             log("hook constructor failed: " + t);
         }
 
-        hookHide("onFinishInput");
-        hookHide("onFinishInputView");
-        hookHide("hideWindow");
+        hookIme("onStartInput");
+        hookIme("onStartInputView");
+        hookIme("onFinishInput");
+        hookIme("onFinishInputView");
+        hookIme("hideWindow");
+        hookIme("onWindowHidden");
+
+        startPeriodic();
     }
 
-    private void hookHide(String method) {
+    private void hookIme(String method) {
         try {
             XposedBridge.hookAllMethods(InputMethodService.class, method, new XC_MethodHook() {
                 @Override
@@ -75,9 +80,33 @@ public class MainHook implements IXposedHookLoadPackage {
                     trigger(method);
                 }
             });
+            log("hooked " + method);
         } catch (Throwable t) {
             log("hook " + method + " failed: " + t);
         }
+    }
+
+    private static void startPeriodic() {
+        if (sPeriodicStarted) {
+            return;
+        }
+        sPeriodicStarted = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(PERIODIC_MS);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    trigger("periodic");
+                }
+            }
+        }, "GDictSaver-Periodic");
+        t.setDaemon(true);
+        t.start();
+        log("periodic flush every " + (PERIODIC_MS / 60000) + " min");
     }
 
     private static void trigger(String reason) {
@@ -90,6 +119,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
         if (task == null) {
+            log("trigger " + reason + ": no task");
             return;
         }
         final long now = SystemClock.elapsedRealtime();
@@ -100,6 +130,7 @@ public class MainHook implements IXposedHookLoadPackage {
             sLastFlush = now;
         }
         final Runnable target = task;
+        log("trigger " + reason + ": flushing");
         try {
             new Thread(new Runnable() {
                 @Override
@@ -117,7 +148,6 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /** 在 facilitator 的字段里找出名为 FlushUserHistory 的 Runnable。 */
     private static Runnable findFlushTask(Object facilitator) {
         StringBuilder diag = new StringBuilder();
         for (Field f : facilitator.getClass().getDeclaredFields()) {
@@ -137,14 +167,13 @@ public class MainHook implements IXposedHookLoadPackage {
                     return (Runnable) value;
                 }
             } catch (Throwable ignored) {
-                // 字段不可读就跳过
+                // ignore
             }
         }
         log("no flush task, candidates: " + diag);
         return null;
     }
 
-    /** nqf 把任务名存在父类的 String 字段里，需要沿继承链找。 */
     private static String taskName(Object task) {
         for (Class<?> c = task.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
             for (Field f : c.getDeclaredFields()) {
@@ -154,9 +183,6 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                     f.setAccessible(true);
                     Object v = f.get(task);
-                    if (v instanceof String && FLUSH_TASK_NAME.equals(v)) {
-                        return FLUSH_TASK_NAME;
-                    }
                     if (v instanceof String && !((String) v).isEmpty()) {
                         return (String) v;
                     }
@@ -173,7 +199,6 @@ public class MainHook implements IXposedHookLoadPackage {
         fileLog(msg);
     }
 
-    /** 写到 Gboard 自己的外部目录，免权限；方便在电脑/别的 App 里直接看。 */
     private static void fileLog(String msg) {
         java.io.FileWriter w = null;
         try {
@@ -182,13 +207,12 @@ public class MainHook implements IXposedHookLoadPackage {
             if (!dir.exists()) {
                 dir.mkdirs();
             }
-            java.io.File f = new java.io.File(dir, "gds.log");
-            w = new java.io.FileWriter(f, true);
+            w = new java.io.FileWriter(new java.io.File(dir, "gds.log"), true);
             String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
                     .format(new java.util.Date());
             w.write(ts + " " + msg + "\n");
         } catch (Throwable ignored) {
-            // 写不了就算了，不影响主流程
+            // ignore
         } finally {
             if (w != null) {
                 try { w.close(); } catch (Throwable ignored) {}
