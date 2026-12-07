@@ -430,6 +430,32 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             sEngineBase = base;
             log("engine base: " + base.getName());
+            // 追踪：切换输入法时到底调了哪些方法
+            for (String n : new String[]{"A", "r", "gg", "q", "g", "z", "F", "c", "t", "u", "w"}) {
+                try {
+                    Class<?> cc = base;
+                    java.lang.reflect.Method mm = null;
+                    while (cc != null && mm == null) {
+                        try {
+                            mm = cc.getDeclaredMethod(n);
+                        } catch (Throwable ignored) {
+                            cc = cc.getSuperclass();
+                        }
+                    }
+                    if (mm == null) {
+                        continue;
+                    }
+                    final String nm = n;
+                    XposedBridge.hookAllMethods(base, n, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            log("call " + nm + " on " + param.thisObject.getClass().getName());
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            log("trace hooks installed");
             final Class<?> baseRef = base;
 
             // 抓实例：hook 所有子类的构造函数
